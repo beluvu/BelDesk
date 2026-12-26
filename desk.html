@@ -1,0 +1,180 @@
+<!doctype html>
+<html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>BelDesk · Локальная сеть</title>
+<style>
+*{box-sizing:border-box}body{margin:0;color:#eaf1f7;background:#111519;font:16px/1.5 system-ui}
+main{width:min(510px,94vw);margin:9vh auto;padding:32px;background:#1a2026;border:1px solid #35404b;border-radius:20px}
+header,nav{display:flex;align-items:center;gap:14px;flex-wrap:wrap}header{justify-content:space-between}
+b,output{font:600 19px monospace;color:#76eac0}small,p{color:#adbac9}h1{font-size:26px;margin:32px 0 4px}
+button,input,select{border:0;border-radius:9px;padding:13px;font:inherit;color:inherit;background:#303c47}
+button{background:#76eac0;color:#10231f;cursor:pointer;font-weight:650}button:hover{filter:brightness(1.1)}
+input:not([type=checkbox]),output{display:block;width:100%;margin:16px 0;font:26px monospace;letter-spacing:3px}
+input[type=checkbox]{accent-color:#76eac0;width:17px;height:17px}label{display:block;margin:16px 0}
+#info{color:#ffcb86;white-space:pre-line}#end,#quit{background:#55313a;color:#ffdddd}
+nav{padding:8px 14px;background:#1a2026}nav button{padding:7px 14px}nav b{margin-right:auto}
+#screen{height:100dvh;display:flex;flex-direction:column;background:#080b0f}
+#stage{min-height:0;flex:1;display:grid;place-items:center;overflow:hidden}
+video{display:block;outline:none;touch-action:none}video.live{cursor:crosshair}
+[hidden]{display:none!important}
+</style>
+<main id="box"><header><b>▰ BelDesk</b><small id="role"></small></header>
+<section id="linux" hidden><h1>Передача экрана</h1>
+<p>Открой в Edge на Windows адрес</p><b id="url"></b><output id="code"></output>
+<select id="quality" aria-label="Качество">
+<option value="720,60">720p · до 60 FPS</option><option value="540,30">540p · до 30 FPS</option>
+<option value="1080,60">1080p · до 60 FPS</option></select>
+<label><input type="checkbox" id="allow"> Мышь и клавиатура</label>
+<small id="hint"></small><p id="request"></p>
+<button id="share" hidden>Выбрать экран</button> <button id="end" hidden>Отклонить</button></section>
+<section id="win" hidden><h1>Подключиться к Linux</h1>
+<p>Введи одноразовый код с экрана ноутбука.</p>
+<form id="form"><input id="pin" inputmode="numeric" placeholder="00000 00000" required maxlength="11" autocomplete="off" aria-label="Код Linux">
+<button id="start">Подключиться →</button></form></section>
+<p id="info" role="status"></p></main>
+<div id="screen" hidden><nav><b>▰ BelDesk</b><small id="mode"></small><span id="fps"></span>
+<button id="full">На весь экран</button><button id="quit">Отключить</button></nav>
+<div id="stage"><video id="v" muted autoplay playsinline tabindex="0"></video></div></div>
+<script>
+'use strict';
+const $=id=>document.getElementById(id), host=location.hostname==='127.0.0.1',
+token=location.hash.slice(1), v=$('v'), msg=s=>$('info').textContent=s;
+let sid='', pc, dc, stream, offer, control=false, busy=false, waiting=false, queue=[], sending=false, last=0;
+$('role').textContent=host?'LINUX / ИСТОЧНИК':'WINDOWS / КЛИЕНТ';
+$(host?'linux':'win').hidden=false;
+async function api(action,data={},auth=host?token:sid){
+ const r=await fetch('/'+action,{method:'POST',headers:{'X-Bel':auth,'Content-Type':'application/json'},
+ body:JSON.stringify({...data,sid}),signal:AbortSignal.timeout(6000)});
+ if(!r.ok)throw Error(({403:'Код неверен или сеанс завершён.',409:'Linux занят или вкладка закрыта.',429:'Подожди минуту перед новой попыткой.'})[r.status]||'Ошибка соединения');
+ return r.json();
+}
+function stop(reason='Сеанс завершён',notify=true){
+ if(sid&&notify)api(host?'stop':'leave').catch(()=>{});
+ sid='';control=false;busy=false;waiting=false;queue=[];offer=null;
+ if(pc){pc.onconnectionstatechange=null;pc.close();pc=null}
+ dc=null;if(stream)stream.getTracks().forEach(t=>t.stop());stream=null;
+ v.srcObject=null;$('box').hidden=false;$('screen').hidden=true;$('start').disabled=false;
+ $('share').hidden=$('end').hidden=true;$('request').textContent='';
+ if(document.fullscreenElement)document.exitFullscreen().catch(()=>{});
+ msg(reason);
+}
+function peer(){
+ const p=new RTCPeerConnection({iceServers:[]});pc=p;
+ p.onconnectionstatechange=()=>{
+ if(pc!==p)return;
+ if(p.connectionState==='failed'||p.connectionState==='closed')stop('Нет прямой связи. Проверь доступ к локальной сети и изоляцию Wi-Fi.');
+ if(p.connectionState==='connected')msg('Соединение установлено');
+ };
+ setTimeout(()=>{if(pc===p&&p.connectionState!=='connected')stop('Нет соединения по Wi-Fi. Проверь маршрут LAN при включённом VPN.')},75000);
+ return p;
+}
+async function gather(p){
+ if(p.iceGatheringState!=='complete')await new Promise(resolve=>{
+ const timer=setTimeout(resolve,3500);
+ p.onicegatheringstatechange=()=>{if(p.iceGatheringState==='complete'){clearTimeout(timer);resolve()}};
+ });
+ return p.localDescription;
+}
+async function pump(){
+ if(sending||!queue.length||!sid)return;
+ sending=true;
+ try{await api('input',{events:queue.splice(0,128)})}
+ catch(e){stop(e.message)}
+ finally{sending=false;if(queue.length)pump()}
+}
+$('share').onclick=async()=>{
+ if(!offer||busy)return;
+ busy=true;$('share').hidden=true;
+ const id=sid;
+ try{
+ const [height,rate]=$('quality').value.split(',').map(Number);
+ const s=await navigator.mediaDevices.getDisplayMedia({video:{height:{ideal:height,max:height},
+ width:{max:Math.ceil(height*16/9)},frameRate:{ideal:rate,max:rate}},audio:false});
+ if(id!==sid){s.getTracks().forEach(t=>t.stop());return}
+ stream=s;const track=s.getVideoTracks()[0];
+ track.contentHint=rate===60?'motion':'detail';
+ track.onended=()=>{if(sid===id)stop()};
+ control=$('allow').checked&&track.getSettings().displaySurface==='monitor';
+ const p=peer();
+ p.ondatachannel=e=>{dc=e.channel;dc.onmessage=m=>{
+ if(!control||sid!==id||typeof m.data!=='string'||m.data.length>256)return;
+ try{const a=JSON.parse(m.data);if(Array.isArray(a)&&a.length===3){
+ if(a[0]==='m'&&queue.length&&queue[queue.length-1][0]==='m')queue.pop();
+ if(queue.length>256)return stop('Перегрузка канала ввода');
+ queue.push(a);pump()}}catch{}
+ }};
+ await p.setRemoteDescription(offer);
+ const sender=p.addTrack(track,s);
+ await p.setLocalDescription(await p.createAnswer());
+ const params=sender.getParameters();
+ if(params.encodings?.length){params.encodings[0].maxFramerate=rate;params.encodings[0].maxBitrate=(height===540?3:height===720?7:12)*1000000;
+ params.degradationPreference='maintain-framerate';await sender.setParameters(params).catch(()=>{})}
+ const answer=await gather(p);
+ if(id!==sid)return;
+ await api('answer',{answer,control});$('end').textContent='Завершить';
+ $('request').textContent='Экран передаётся · '+(control?'Управление включено':'Только просмотр');
+ }catch(e){if(id===sid)stop(e.message)}
+};
+$('form').onsubmit=async e=>{
+ e.preventDefault();const pin=$('pin').value.replace(/\s/g,'');
+ if(!/^\d{10}$/.test(pin))return msg('Введи 10 цифр');
+ $('start').disabled=true;msg('Подготовка соединения…');
+ try{
+ const p=peer();p.addTransceiver('video',{direction:'recvonly'});dc=p.createDataChannel('input');
+ p.ontrack=e=>{v.srcObject=new MediaStream([e.track]);v.play().catch(()=>{});
+ $('box').hidden=true;$('screen').hidden=false;v.focus();resize()};
+ await p.setLocalDescription(await p.createOffer());
+ const r=await api('join',{offer:await gather(p)},pin);
+ sid=r.sid;$('pin').value='';waiting=true;msg('Подтверди запрос в окне BelDesk на Linux.');
+ }catch(e){stop(e.message)}
+};
+async function tick(){
+ try{
+ if(host){
+ const r=await api('status');
+ $('url').textContent=r.url;$('code').textContent=r.pin?r.pin.slice(0,5)+' '+r.pin.slice(5):'';
+ $('allow').disabled=!r.control||busy;$('quality').disabled=busy;
+ $('hint').textContent=r.control?'Для управления выбери весь экран. Поддерживается один монитор.':'Только просмотр. Управление требует X11 и libXtst.';
+ if(sid&&sid!==r.sid)stop('Клиент отключился',false);
+ if(r.sid&&!busy&&r.offer){
+ sid=r.sid;offer=r.offer;$('request').textContent='Запрос от '+r.peer+'. Разреши только своё устройство.';
+ $('share').hidden=!offer;$('end').hidden=false;$('end').textContent='Отклонить';msg('');
+ }
+ }else if(sid){
+ const id=sid,r=await api('poll');if(id!==sid)return;
+ if(r.answer&&waiting){
+ waiting=false;control=r.control;$('mode').textContent=control?'Управление':'Просмотр';
+ v.classList.toggle('live',control);await pc.setRemoteDescription(r.answer);
+ }
+ }
+ }catch(e){if(sid||host)stop(e.message)}
+ setTimeout(tick,waiting?600:host?1000:2400);
+}
+function resize(){
+ if(!v.videoWidth)return;
+ const b=$('stage'),k=Math.min(b.clientWidth/v.videoWidth,b.clientHeight/v.videoHeight);
+ v.style.width=v.videoWidth*k+'px';v.style.height=v.videoHeight*k+'px';
+}
+new ResizeObserver(resize).observe($('stage'));v.onresize=resize;
+function send(...a){if(!host&&control&&dc?.readyState==='open')dc.send(JSON.stringify(a))}
+function move(e){
+ const r=v.getBoundingClientRect(),clip=x=>Math.max(0,Math.min(1,x));
+ send('m',clip((e.clientX-r.left)/r.width),clip((e.clientY-r.top)/r.height));
+}
+v.onpointermove=e=>{if(e.timeStamp-last>7){move(e);last=e.timeStamp}};
+v.onpointerdown=e=>{v.focus();v.setPointerCapture(e.pointerId);move(e);send('b',e.button+1,1)};
+v.onpointerup=e=>{move(e);send('b',e.button+1,0)};
+v.oncontextmenu=e=>e.preventDefault();
+v.onwheel=e=>{e.preventDefault();send('w',Math.sign(e.deltaY),0)};
+v.onkeydown=v.onkeyup=e=>{if(control&&!e.metaKey){e.preventDefault();if(!e.repeat)send('k',e.code,Number(e.type==='keydown'))}};
+v.onblur=v.onpointercancel=()=>send('reset',0,0);
+$('quit').onclick=$('end').onclick=()=>stop();
+$('full').onclick=async()=>{if(document.fullscreenElement)await document.exitFullscreen();else await $('screen').requestFullscreen();v.focus()};
+let frames=0,stamp=performance.now();
+setInterval(()=>{
+ const now=performance.now(),q=v.getVideoPlaybackQuality(),n=q.totalVideoFrames-q.droppedVideoFrames;
+ $('fps').textContent=v.videoWidth+'×'+v.videoHeight+' · '+Math.max(0,Math.round((n-frames)*1000/(now-stamp)))+' FPS';
+ frames=n;stamp=now;
+},1000);
+window.onpagehide=()=>{if(sid)fetch(host?'/stop':'/leave',{method:'POST',headers:{'X-Bel':host?token:sid},body:JSON.stringify({sid}),keepalive:true}).catch(()=>{})};
+tick();
+</script></html>
